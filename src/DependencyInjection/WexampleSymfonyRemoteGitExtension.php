@@ -3,7 +3,6 @@
 namespace Wexample\SymfonyRemoteGit\DependencyInjection;
 
 use Symfony\Component\DependencyInjection\ContainerBuilder;
-use Symfony\Component\DependencyInjection\Reference;
 use Wexample\PhpRemoteGit\Class\GitHubClient;
 use Wexample\PhpRemoteGit\Class\GitLabClient;
 use Wexample\SymfonyHelpers\DependencyInjection\AbstractWexampleSymfonyExtension;
@@ -75,7 +74,7 @@ class WexampleSymfonyRemoteGitExtension extends AbstractWexampleSymfonyExtension
         foreach ($config['accounts'] as $key => $account) {
             $accounts[(string) $key] = [
                 'owner' => $account['owner'],
-                'client' => new Reference(WexampleSymfonyRemoteExtension::SERVICE_CLIENT_PREFIX.self::CLIENT_PREFIX.$key),
+                'client' => WexampleSymfonyRemoteExtension::getClientReference(self::CLIENT_PREFIX.$key),
             ];
         }
 
