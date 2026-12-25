@@ -1,6 +1,6 @@
 # symfony-remote-git
 
-Version: 4.0.1
+Version: 5.0.0
 
 The repositories of GitHub and GitLab accounts and the commits of each day, kept up to date and summed up for symfony-git
 
