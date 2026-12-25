@@ -10,6 +10,7 @@ use Wexample\PhpApi\Exceptions\ApiException;
 use Wexample\PhpRemoteGit\Class\GitRepository;
 use Wexample\PhpRemoteGit\Interface\GitHostClientInterface;
 use Wexample\SymfonyGit\Service\GitActivityService;
+use Wexample\SymfonyHelpers\Entity\AbstractEntity;
 use Wexample\SymfonyRemoteGit\Entity\RemoteGitRepository;
 use Wexample\SymfonyRemoteGit\Repository\RemoteGitRepositoryRepository;
 
@@ -21,6 +22,11 @@ use Wexample\SymfonyRemoteGit\Repository\RemoteGitRepositoryRepository;
  *
  * A host failing leaves what was read before, logged: tried again on the
  * next pass.
+ *
+ * Written through the connection rather than the entity manager: a pass runs
+ * once a response has left, on the manager of the request that made it, which
+ * is not its to flush — what that request changed and chose not to save would
+ * be saved with the repositories.
  */
 class RemoteGitRefreshService
 {
@@ -68,8 +74,6 @@ class RemoteGitRefreshService
             }
         }
 
-        $this->entityManager->flush();
-
         return $read;
     }
 
@@ -99,20 +103,21 @@ class RemoteGitRefreshService
         }
 
         foreach ($found as $repository) {
-            if (isset($known[$repository->id])) {
-                $known[$repository->id]->setName($repository->name)->setUrl($repository->url);
-                unset($known[$repository->id]);
-            } else {
-                $this->entityManager->persist($this->repositories->createNewRemoteGitRepository($key, $repository->id, $repository->name, $repository->url));
+            $row = $known[$repository->id] ?? null;
+            unset($known[$repository->id]);
+
+            if (null === $row) {
+                $this->entityManager->getConnection()->insert(...$this->getRow($this->repositories->createNewRemoteGitRepository($key, $repository->id, $repository->name, $repository->url)));
+            } elseif ($row->getName() !== $repository->name || $row->getUrl() !== $repository->url) {
+                $this->update($row->setName($repository->name)->setUrl($repository->url), ['name', 'url']);
             }
         }
 
         // Gone from the host: no longer counted.
         foreach ($known as $repository) {
-            $this->entityManager->remove($repository);
+            $this->entityManager->getConnection()->delete(...$this->getRow($repository, [AbstractEntity::PROPERTY_NAME_ID]));
         }
 
-        $this->entityManager->flush();
         $this->cache->save($listed->set($now->getTimestamp())->expiresAfter($this->refreshHours * 3600));
     }
 
@@ -139,8 +144,42 @@ class RemoteGitRefreshService
             return false;
         }
 
-        $repository->setCommits($commits, $now);
+        $this->update($repository->setCommits($commits, $now), ['commits', 'refreshedAt']);
 
         return true;
+    }
+
+    /**
+     * @param list<string> $fields the properties that changed, set on the entity first: the rest of the pass reads them
+     */
+    private function update(RemoteGitRepository $repository, array $fields): void
+    {
+        [$table, $data, $types] = $this->getRow($repository, $fields);
+        [, $id, $idTypes] = $this->getRow($repository, [AbstractEntity::PROPERTY_NAME_ID]);
+
+        $this->entityManager->getConnection()->update($table, $data, $id, $types + $idTypes);
+    }
+
+    /**
+     * What a write through the connection takes: the table, then these
+     * properties of the repository by column and their types, as the mapping
+     * names them.
+     *
+     * @param list<string>|null $fields every property when null
+     *
+     * @return array{string, array<string, mixed>, array<string, string|null>}
+     */
+    private function getRow(RemoteGitRepository $repository, ?array $fields = null): array
+    {
+        $metadata = $this->entityManager->getClassMetadata(RemoteGitRepository::class);
+        $data = $types = [];
+
+        foreach ($fields ?? $metadata->getFieldNames() as $field) {
+            $column = $metadata->getColumnName($field);
+            $data[$column] = $metadata->getFieldValue($repository, $field);
+            $types[$column] = $metadata->getTypeOfField($field);
+        }
+
+        return [$metadata->getTableName(), $data, $types];
     }
 }

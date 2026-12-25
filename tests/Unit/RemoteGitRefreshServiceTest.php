@@ -5,20 +5,39 @@ declare(strict_types=1);
 namespace Wexample\SymfonyRemoteGit\Tests\Unit;
 
 use DateTimeImmutable;
-use Doctrine\ORM\EntityManagerInterface;
+use Doctrine\DBAL\DriverManager;
+use Doctrine\DBAL\Types\Type;
+use Doctrine\ORM\EntityManager;
+use Doctrine\ORM\Mapping\UnderscoreNamingStrategy;
+use Doctrine\ORM\ORMSetup;
+use Doctrine\ORM\Tools\SchemaTool;
+use Doctrine\Persistence\ManagerRegistry;
 use PHPUnit\Framework\TestCase;
 use Psr\Log\AbstractLogger;
 use Stringable;
+use Symfony\Bridge\Doctrine\Types\UuidType;
 use Symfony\Component\Cache\Adapter\ArrayAdapter;
+use Symfony\Component\HttpFoundation\Request;
+use Symfony\Component\HttpFoundation\Response;
+use Symfony\Component\HttpKernel\Event\TerminateEvent;
+use Symfony\Component\HttpKernel\HttpKernelInterface;
 use Wexample\PhpRemoteGit\Class\GitRepository;
 use Wexample\SymfonyRemoteGit\Entity\RemoteGitRepository;
+use Wexample\SymfonyRemoteGit\EventSubscriber\RemoteGitRefreshSubscriber;
+use Wexample\SymfonyRemoteGit\Repository\RemoteGitRepositoryRepository;
 use Wexample\SymfonyRemoteGit\Service\RemoteGitRefreshService;
+use Wexample\SymfonyRemoteGit\Tests\Fixtures\AppNote;
 use Wexample\SymfonyRemoteGit\Tests\Fixtures\FakeGitHostClient;
-use Wexample\SymfonyRemoteGit\Tests\Fixtures\InMemoryRemoteGitRepositoryRepository;
 
+/**
+ * The passes are run on an entity manager and a table as an application has
+ * them, in memory: what a pass keeps is read back from the table.
+ */
 final class RemoteGitRefreshServiceTest extends TestCase
 {
-    private InMemoryRemoteGitRepositoryRepository $repositories;
+    private EntityManager $entityManager;
+
+    private RemoteGitRepositoryRepository $repositories;
 
     private ArrayAdapter $cache;
 
@@ -27,7 +46,23 @@ final class RemoteGitRefreshServiceTest extends TestCase
 
     protected function setUp(): void
     {
-        $this->repositories = new InMemoryRemoteGitRepositoryRepository();
+        if (! Type::hasType(UuidType::NAME)) {
+            Type::addType(UuidType::NAME, UuidType::class);
+        }
+
+        $config = ORMSetup::createAttributeMetadataConfig([], true);
+        $config->enableNativeLazyObjects(true);
+        // The columns as an application names them, and as the table's unique key does.
+        $config->setNamingStrategy(new UnderscoreNamingStrategy(CASE_LOWER, true));
+        $this->entityManager = new EntityManager(DriverManager::getConnection(['driver' => 'pdo_sqlite', 'memory' => true], $config), $config);
+        (new SchemaTool($this->entityManager))->createSchema([
+            $this->entityManager->getClassMetadata(RemoteGitRepository::class),
+            $this->entityManager->getClassMetadata(AppNote::class),
+        ]);
+
+        $registry = $this->createStub(ManagerRegistry::class);
+        $registry->method('getManagerForClass')->willReturn($this->entityManager);
+        $this->repositories = new RemoteGitRepositoryRepository($registry);
         $this->cache = new ArrayAdapter();
     }
 
@@ -36,15 +71,6 @@ final class RemoteGitRefreshServiceTest extends TestCase
      */
     private function service(array $clients): RemoteGitRefreshService
     {
-        $rows = $this->repositories;
-        $entityManager = $this->createStub(EntityManagerInterface::class);
-        $entityManager->method('persist')->willReturnCallback(static function (object $row) use ($rows): void {
-            $rows->rows[] = $row;
-        });
-        $entityManager->method('remove')->willReturnCallback(static function (object $row) use ($rows): void {
-            $rows->rows = array_values(array_filter($rows->rows, static fn (object $kept): bool => $kept !== $row));
-        });
-
         $warnings = &$this->warnings;
         $logger = new class ($warnings) extends AbstractLogger {
             public function __construct(private array &$warnings)
@@ -59,7 +85,7 @@ final class RemoteGitRefreshServiceTest extends TestCase
 
         return new RemoteGitRefreshService(
             $this->repositories,
-            $entityManager,
+            $this->entityManager,
             $this->cache,
             $logger,
             24,
@@ -73,13 +99,16 @@ final class RemoteGitRefreshServiceTest extends TestCase
     }
 
     /**
+     * What the table holds, read again: not what a pass left in memory.
+     *
      * @return array<string, RemoteGitRepository> by account and name
      */
     private function rows(): array
     {
+        $this->entityManager->clear();
         $rows = [];
 
-        foreach ($this->repositories->rows as $row) {
+        foreach ($this->repositories->findAll() as $row) {
             $rows[$row->getAccount().'/'.$row->getName()] = $row;
         }
 
@@ -165,6 +194,7 @@ final class RemoteGitRefreshServiceTest extends TestCase
         $this->service(['github' => $github])->refresh();
         $this->cache->clear();
         $this->rows()['github/api']->setCommits(['2026-11-13' => 4], new DateTimeImmutable('-2 days'));
+        $this->entityManager->flush();
 
         $github->failing = true;
         $this->assertSame(0, $this->service(['github' => $github])->refresh());
@@ -175,5 +205,27 @@ final class RemoteGitRefreshServiceTest extends TestCase
         // Not marked as listed: the next pass asks the host again.
         $this->service(['github' => $github])->refresh();
         $this->assertSame(3, $github->listed);
+    }
+
+    public function testWhatARequestLeftUnsavedIsNotWrittenByThePassThatFollowsItsResponse(): void
+    {
+        $note = new AppNote('Kept');
+        $this->entityManager->persist($note);
+        $this->entityManager->flush();
+
+        // The request: a value it refused, set on the entity and never flushed.
+        $note->title = 'Refused';
+
+        $github = new FakeGitHostClient([$this->repository('acme/api', 'api')], ['acme/api' => ['2026-11-13' => 4]]);
+        (new RemoteGitRefreshSubscriber($this->service(['github' => $github]), new ArrayAdapter(), true, 3))->onTerminate(
+            new TerminateEvent($this->createStub(HttpKernelInterface::class), new Request(), new Response())
+        );
+
+        $this->assertSame('Kept', $this->entityManager->getConnection()->fetchOne('SELECT title FROM app_note'));
+        // Nor taken from the manager: still the request's to save or to drop.
+        $this->assertTrue($this->entityManager->contains($note));
+        $this->assertSame('Refused', $note->title);
+        // What the pass read is kept all the same.
+        $this->assertSame(['2026-11-13' => 4], $this->rows()['github/api']->getCommits());
     }
 }
