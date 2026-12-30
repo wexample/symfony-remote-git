@@ -1,7 +1,7 @@
 {
   "name": "wexample/symfony-remote-git",
   "description": "The repositories of GitHub and GitLab accounts and the commits of each day, kept up to date and summed up for symfony-git",
-  "version": "5.0.0",
+  "version": "5.0.1",
   "type": "library",
   "license": "MIT",
   "authors": [
